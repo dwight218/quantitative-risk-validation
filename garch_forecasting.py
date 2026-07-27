@@ -19,7 +19,7 @@ def run_garch_pipeline(symbol: str = "^GSPC", start_date: str = "2020-01-01", en
     if raw_df.empty:
         raise ValueError(f"No price data retrieved for ticker symbol: {symbol}")
         
-    # Unpack MultiIndex columns if yfinance formats them that way
+    # Parse MultiIndex dataframes for single asset series extraction
     if isinstance(raw_df.columns, pd.MultiIndex):
         prices = raw_df['Close'][symbol].dropna()
     else:
@@ -32,7 +32,6 @@ def run_garch_pipeline(symbol: str = "^GSPC", start_date: str = "2020-01-01", en
     garch_spec = arch_model(returns, mean='Constant', vol='Garch', p=1, q=1, dist='studentst')
     
     try:
-        # Increase max iterations to prevent typical convergence failures on choppy data
         fit_results = garch_spec.fit(disp='off', options={'maxiter': 250})
     except Exception as ex:
         logger.error(f"GARCH optimization routine failed to converge: {str(ex)}")
@@ -40,27 +39,23 @@ def run_garch_pipeline(symbol: str = "^GSPC", start_date: str = "2020-01-01", en
         
     print(fit_results.summary())
     
-    # --- MODEL CRITIQUE & VALIDATION DIAGNOSTICS ---
-    # Retrieve standardized residuals: e_t = r_t / sigma_t
+    # --- STRUCTURAL DIAGNOSTIC CHECKS ---
     std_resid = fit_results.resid / fit_results.conditional_volatility
     std_resid = std_resid.dropna()
     
-    # Check for remaining auto-correlation in squared standardized residuals (Ljung-Box)
-    # If the model is valid, the p-values for squared residuals should be > 0.05 (no remaining ARCH effects)
+    # Execute post-estimation residual autocorrelation checks
     lb_test = acorr_ljungbox(std_resid**2, lags=[10], return_df=True)
     p_val = lb_test['lb_pvalue'].values[0]
     
     logger.info(f"Diagnostic Check: Ljung-Box Q-test (lag 10) p-value on squared residuals: {p_val:.5f}")
     if p_val < 0.05:
-        logger.warning("Validation Warning: Significant conditional heteroskedasticity remains in residuals. Consider an asymmetric model like EGARCH.")
+        logger.warning("Validation Failure: Significant conditional heteroskedasticity detected in residual series.")
     else:
         logger.info("Validation Pass: No significant conditional heteroskedasticity detected in residuals.")
         
-    # Generate variance projections
     forecast_horizon = fit_results.forecast(horizon=5)
     last_row_variance = forecast_horizon.variance.iloc[-1]
     
-    # Scale up variance to annualized volatility metric assuming 252 trading days
     annual_vol_series = np.sqrt(last_row_variance * 252)
     
     print("\n--- 5-Day Forward Horizon Annualized Volatility Projections (%) ---")
@@ -69,5 +64,4 @@ def run_garch_pipeline(symbol: str = "^GSPC", start_date: str = "2020-01-01", en
     return fit_results
 
 if __name__ == "__main__":
-    # Test on S&P 500 tracking frame
     model_fit = run_garch_pipeline("^GSPC")
