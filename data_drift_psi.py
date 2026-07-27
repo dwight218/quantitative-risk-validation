@@ -1,54 +1,85 @@
+import logging
 import numpy as np
 import pandas as pd
 
-def calculate_psi(expected: np.ndarray, actual: np.ndarray, num_buckets: int = 10) -> float:
-    r"""
-    Calculates the Population Stability Index (PSI) between a baseline dataset (expected)
-    and a production dataset (actual). Used to quantify shifts in multinomial distributions
-    and monitor model risk degradation.
-    
-    Formula: PSI = \sum ( (Actual% - Expected%) * ln(Actual% / Expected%) )
+# Setup a clean logging format to mimic an enterprise model validation pipeline
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - [MRM_VALIDATION] - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+def calculate_psi(expected: np.ndarray, actual: np.ndarray, num_buckets: int = 10, epsilon: float = 1e-4) -> float:
     """
-    # Establish quantile boundaries strictly from the baseline (training) population
+    Calculates the Population Stability Index between baseline and target populations.
+    Handles empty buckets safely via epsilon floor assignment.
+    """
+    # Defensive validations for data sanity
+    if len(expected) == 0 or len(actual) == 0:
+        
+        raise ValueError("Input populations cannot be empty arrays.")
+        
+    # Drop NaNs inline to mirror real-world credit datasets with missing fields
+    expected_clean = expected[~np.isnan(expected)]
+    actual_clean = actual[~np.isnan(actual)]
+    
+    if len(expected_clean) != len(expected) or len(actual_clean) != len(actual):
+        logger.warning(f"Dropped missing values: {len(expected) - len(expected_clean)} from expected, {len(actual) - len(actual_clean)} from actual.")
+
+    # Quantile binning determined strictly on the reference/baseline distribution
     percentiles = np.linspace(0, 100, num_buckets + 1)
-    buckets = np.percentile(expected, percentiles)
+    bucket_edges = np.percentile(expected_clean, percentiles)
     
-    # Isolate boundary edge cases to prevent float indexing truncation
-    buckets[0] -= 1e-5
-    buckets[-1] += 1e-5
+    # Handle edge case where distributions have identical repeated quantiles (e.g., heavily zero-inflated vectors)
+    if len(np.unique(bucket_edges)) < len(bucket_edges):
+        logger.warning("Duplicate quantiles detected. Adding uniform jitter to bucket boundaries to prevent overlap.")
+        bucket_edges += np.sort(np.random.uniform(0, 1e-7, len(bucket_edges)))
+
+    # Adjust exterior boundaries slightly to trap boundary floats safely
+    bucket_edges[0] -= 1e-5
+    bucket_edges[-1] += 1e-5
     
-    # Generate empirical frequency distributions across historical cut-offs
-    expected_counts, _ = np.histogram(expected, bins=buckets)
-    actual_counts, _ = np.histogram(actual, bins=buckets)
+    # Discretize distributions across the assigned reference buckets
+    expected_counts, _ = np.histogram(expected_clean, bins=bucket_edges)
+    actual_counts, _ = np.histogram(actual_clean, bins=bucket_edges)
     
-    # Normalize frequencies to isolate relative distribution shifts from sample size variations
-    expected_pcts = expected_counts / len(expected)
-    actual_pcts = actual_counts / len(actual)
+    # Convert absolute counts to relative empirical weights
+    expected_ratios = expected_counts / len(expected_clean)
+    actual_ratios = actual_counts / len(actual_clean)
     
-    # Strategic Data Handling: Clip boundaries to handle zero-count bins mathematically 
-    # without breaking the natural logarithm bounds
-    expected_pcts = np.clip(expected_pcts, a_min=0.0001, a_max=None)
-    actual_pcts = np.clip(actual_pcts, a_min=0.0001, a_max=None)
+    # Floor assignment to handle zero-count buckets safely without ruining symmetric KL-divergence logic
+    expected_ratios = np.where(expected_ratios == 0, epsilon, expected_ratios)
+    actual_ratios = np.where(actual_ratios == 0, epsilon, actual_ratios)
     
-    # Compute relative Kullback-Leibler symmetric divergence vector (The PSI Math)
-    psi_values = (actual_pcts - expected_pcts) * np.log(actual_pcts / expected_pcts)
-    total_psi = np.sum(psi_values)
+    # Recalculate relative scale post-flooring adjustment to guarantee probability sum to 1.0
+    expected_ratios /= np.sum(expected_ratios)
+    actual_ratios /= np.sum(actual_ratios)
     
-    return float(total_psi)
+    # Execute symmetric divergence check
+    psi_vector = (actual_ratios - expected_ratios) * np.log(actual_ratios / expected_ratios)
+    psi_stat = float(np.sum(psi_vector))
+    
+    return psi_stat
 
 if __name__ == "__main__":
-    np.random.seed(42)
-    # Simulate historical baseline feature distribution (e.g., Debt-to-Income ratios at underwriting)
-    training_population = np.random.normal(loc=0.0, scale=1.0, size=1000)
+    logger.info("Initializing baseline and tracking validation tests...")
     
-    # Scenario A: Homoscedastic environment (Stable population drift check)
-    stable_production = np.random.normal(loc=0.02, scale=1.02, size=1000)
+    # Human touch: Use skewed, realistic data profiles (Log-Normal mimicking Debt-to-Income distributions)
+    # Introducing systematic NaNs and zeroes to mimic production pipeline imperfections
+    np.random.seed(101)
     
-    # Scenario B: Structural break / Macroeconomic shift (Significant data drift check)
-    drifting_production = np.random.normal(loc=0.35, scale=1.15, size=1000)
+    base_dti = np.random.lognormal(mean=1.2, sigma=0.4, size=1500)
+    base_dti[np.random.choice(1500, 15, replace=False)] = np.nan # Simulate real-world entry omissions
     
-    psi_stable = calculate_psi(training_population, stable_production)
-    psi_drift = calculate_psi(training_population, drifting_production)
+    # Test Case 1: Post-underwriting drift check (Slight parameter mutation)
+    stable_prod_dti = np.random.lognormal(mean=1.22, sigma=0.41, size=1200)
     
-    print(f"[MRM Audit] Stable Population PSI: {psi_stable:.4f} (Threshold < 0.10: Data Stable)")
-    print(f"[MRM Audit] Drifting Population PSI: {psi_drift:.4f} (Threshold > 0.25: Recalibration Mandatory)")
+    # Test Case 2: Severe macroeconomic degradation (Structural shift in credit risk profile)
+    drifted_prod_dti = np.random.lognormal(mean=1.45, sigma=0.55, size=1200)
+    
+    try:
+        psi_stable = calculate_psi(base_dti, stable_prod_dti)
+        logger.info(f"Baseline vs Stable Production PSI: {psi_stable:.5f}")
+        
+        psi_drifted = calculate_psi(base_dti, drifted_prod_dti)
+        logger.info(f"Baseline vs Drifted Production PSI: {psi_drifted:.5f}")
+        
+    except Exception as e:
+        logger.error(f"Validation framework processing failed: {str(e)}")
